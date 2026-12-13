@@ -75,5 +75,7 @@ cargo build --release
 Если программа оказалась полезной и помогла сделать классные светильники, вы можете поддержать развитие проекта:
 
 - Поставить звёздочку репозиторию на GitHub
-- Отправить донат: [Boosty](https://boosty.to/your_link) / [ЮMoney / карта](https://your_donate_link) *(замените ссылки на свои перед публикацией)*
+- Отправить донат на [Boosty](https://boosty.to/garipov_aidar/donate) или по QR-коду:
+
+![QR-код для доната на Boosty](assets/donate_qr.png)
 

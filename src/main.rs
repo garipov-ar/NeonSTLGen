@@ -706,7 +706,7 @@ impl eframe::App for NeonApp {
                         ui.heading("Поддержать проект");
                         ui.label("Если программа помогла в печати и сборке светильников, вы можете поддержать разработку донатом:");
                         ui.horizontal(|ui| {
-                            ui.hyperlink_to("Boosty / Донат", "https://boosty.to/your_link");
+                            ui.hyperlink_to("Boosty / Донат", "https://boosty.to/garipov_aidar/donate");
                             ui.label("•");
                             ui.hyperlink_to("GitHub / Звезда", "https://github.com/garipov-ar/NeonSTLGen");
                         });
