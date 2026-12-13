@@ -69,6 +69,9 @@ struct NeonApp {
     error_msg: Option<String>,
     dirty: bool,
     show_tips: bool,
+    show_donate_popup: bool,
+    dont_show_donate_again: bool,
+    donate_qr_tex: Option<egui::TextureHandle>,
 }
 
 impl NeonApp {
@@ -90,6 +93,10 @@ impl NeonApp {
             .unwrap_or_default();
 
         let output_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+        let donate_qr_tex = load_donate_qr_texture(&cc.egui_ctx);
+        let hide_flag_path = donate_hide_flag_path();
+        let hidden_by_user = hide_flag_path.as_ref().map(|p| p.exists()).unwrap_or(false);
 
         let mut app = Self {
             source: InputSource::Text,
@@ -119,6 +126,9 @@ impl NeonApp {
             error_msg: None,
             dirty: true,
             show_tips: false,
+            show_donate_popup: !hidden_by_user,
+            dont_show_donate_again: hidden_by_user,
+            donate_qr_tex,
         };
         app.rebuild_preview();
         app
@@ -261,6 +271,33 @@ impl NeonApp {
             }
         }
     }
+}
+
+fn donate_hide_flag_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("NeonSTLGen").join("hide_donate_popup"))
+}
+
+fn save_donate_hide_flag(hide: bool) {
+    if let Some(path) = donate_hide_flag_path() {
+        if hide {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, b"1");
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn load_donate_qr_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let bytes = include_bytes!("../assets/donate_qr.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture("donate_qr", color_img, egui::TextureOptions::NEAREST))
 }
 
 fn install_cyrillic_font(ctx: &egui::Context) {
@@ -713,6 +750,38 @@ impl eframe::App for NeonApp {
                     });
                 });
             self.show_tips = open;
+        }
+
+        if self.show_donate_popup {
+            let mut open = self.show_donate_popup;
+            egui::Window::new("Поддержать проект NeonSTLGen")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label("Программа полностью бесплатна.");
+                        ui.label("Если она помогла сделать крутой светильник — можно поддержать автора!");
+                        ui.add_space(8.0);
+                        if let Some(ref tex) = self.donate_qr_tex {
+                            ui.image((tex.id(), egui::vec2(160.0, 160.0)));
+                            ui.add_space(6.0);
+                        }
+                        ui.hyperlink_to("Открыть Boosty (донат)", "https://boosty.to/garipov_aidar/donate");
+                        ui.add_space(8.0);
+                        if ui.checkbox(&mut self.dont_show_donate_again, "Больше не показывать при запуске").changed() {
+                            save_donate_hide_flag(self.dont_show_donate_again);
+                        }
+                        ui.add_space(6.0);
+                        if ui.add_sized([140.0, 28.0], egui::Button::new("Закрыть")).clicked() {
+                            self.show_donate_popup = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_donate_popup = false;
+            }
         }
     }
 }

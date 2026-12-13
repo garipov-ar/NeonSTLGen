@@ -13,3 +13,4 @@ i_overlay = "3.1"
 earcutr = "0.5"
 glam = "0.29"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
