@@ -1,0 +1,4 @@
+/target
+*.stl
+*.3mf
+Cargo.lock

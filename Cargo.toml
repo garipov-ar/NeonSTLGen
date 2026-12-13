@@ -1,0 +1,15 @@
+[package]
+name = "neon_stl_gen"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"
+ttf-parser = "0.25"
+usvg = "0.45"
+i_overlay = "3.1"
+earcutr = "0.5"
+glam = "0.29"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
