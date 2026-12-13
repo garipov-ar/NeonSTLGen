@@ -341,7 +341,7 @@ impl eframe::App for NeonApp {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.heading("NeonSTLGen");
+                        ui.heading(format!("NeonSTLGen v{}", env!("CARGO_PKG_VERSION")));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("? Памятка").clicked() {
                                 self.show_tips = !self.show_tips;
@@ -793,8 +793,12 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([850.0, 560.0]),
         ..Default::default()
     };
+    let title = format!(
+        "NeonSTLGen v{} — Генератор светильников для 3D-печати",
+        env!("CARGO_PKG_VERSION")
+    );
     eframe::run_native(
-        "NeonSTLGen — Генератор светильников для 3D-печати",
+        &title,
         options,
         Box::new(|cc| Ok(Box::new(NeonApp::new(cc)))),
     )
