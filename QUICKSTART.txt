@@ -1,0 +1,34 @@
+NeonSTLGen  |  Design. Print. Illuminate.
+Windows x64  •  English / Русский
+
+ENGLISH
+
+Extract the ZIP and run the EXE. Choose a language at the top left.
+To inspect the sample, open AO.3mf in your slicer. Select your printer
+profile and check the bed dimensions and layer preview before printing.
+
+To recreate the sample, enter AO in Arial, select the three-part lightbox
+and set a 220 × 220 mm bed. Click Fit 3MF set to bed, select an output
+folder and click Export 3MF project. Export STL saves separate files.
+
+The sample has no wire hole. A 5 mm hole would cross a wall. Try a bolder
+font or a smaller hole and check the export message. The sample was sliced
+in Anycubic Slicer Next. Physical fit has not been tested.
+
+РУССКИЙ
+
+Распакуйте ZIP и запустите EXE. Выберите «Русский» слева вверху.
+Откройте AO.3mf в слайсере. Перед печатью выберите профиль принтера,
+проверьте размер стола и посмотрите слои.
+
+Чтобы повторить пример, введите AO шрифтом Arial, выберите трёхслойный
+лайтбокс и стол 220 × 220 мм. Нажмите «Вписать комплект 3MF в стол»,
+выберите папку сохранения и нажмите «Проект .3mf (слайсер)».
+Кнопка «Сгенерировать STL» сохраняет детали отдельно.
+
+В примере нет отверстия под провод. Диаметр 5 мм не помещается между
+стенками. Попробуйте более жирный шрифт или меньший диаметр и проверьте
+сообщение после экспорта. Образец нарезан в Anycubic Slicer Next.
+Посадка деталей на физическом отпечатке пока не проверена.
+
+https://github.com/garipov-ar/NeonSTLGen/issues

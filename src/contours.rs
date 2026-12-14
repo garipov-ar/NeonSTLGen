@@ -1,3 +1,4 @@
+use crate::language::tr;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::overlay::FloatOverlay;
@@ -189,10 +190,10 @@ pub fn text_to_shapes(
     letter_spacing_mm: f64,
     connect_bar_mm: f64,
 ) -> Result<Shapes, String> {
-    let face = Face::parse(font_bytes, 0).map_err(|e| format!("Ошибка чтения шрифта: {e}"))?;
+    let face = Face::parse(font_bytes, 0).map_err(|e| localized_format!("Cannot read font: {e}", "Ошибка чтения шрифта: {e}"))?;
     let units_per_em = face.units_per_em() as f64;
     if units_per_em <= 0.0 {
-        return Err("Некорректный шрифт (units_per_em <= 0)".into());
+        return Err(tr("Invalid font (units_per_em <= 0)", "Некорректный шрифт (units_per_em <= 0)").into());
     }
     // Initial scale: 1 em = 100 mm, then we normalize to exact target_height_mm
     let scale = 100.0 / units_per_em;
@@ -226,7 +227,7 @@ pub fn text_to_shapes(
     }
 
     if all_contours.is_empty() {
-        return Err("Нет контуров для генерации (проверьте текст и шрифт)".into());
+        return Err(tr("No outlines found. Check the text and font.", "Нет контуров для генерации (проверьте текст и шрифт)").into());
     }
 
     let mut shapes = FloatOverlay::with_subj(&all_contours).overlay(OverlayRule::Union, FillRule::NonZero);
@@ -250,13 +251,13 @@ pub fn text_to_shapes(
 
 pub fn svg_to_shapes(svg_bytes: &[u8], target_height_mm: f64) -> Result<Shapes, String> {
     let opt = usvg::Options::default();
-    let tree = usvg::Tree::from_data(svg_bytes, &opt).map_err(|e| format!("Ошибка чтения SVG: {e}"))?;
+    let tree = usvg::Tree::from_data(svg_bytes, &opt).map_err(|e| localized_format!("Cannot read SVG: {e}", "Ошибка чтения SVG: {e}"))?;
 
     let mut all_contours: Vec<Contour> = Vec::new();
     collect_usvg_group(tree.root(), &mut all_contours);
 
     if all_contours.is_empty() {
-        return Err("В SVG не найдено векторных контуров (если там текст, переведите его в кривые)".into());
+        return Err(tr("No vector paths found in the SVG. Convert text to paths first.", "В SVG не найдено векторных контуров (если там текст, переведите его в кривые)").into());
     }
 
     let shapes = FloatOverlay::with_subj(&all_contours).overlay(OverlayRule::Union, FillRule::EvenOdd);
@@ -353,10 +354,10 @@ pub fn bounding_box(shapes: &Shapes) -> Option<(Pt, Pt)> {
 }
 
 pub fn normalize_and_scale(shapes: &Shapes, target_height_mm: f64) -> Result<Shapes, String> {
-    let (min_p, max_p) = bounding_box(shapes).ok_or("Пустая геометрия")?;
+    let (min_p, max_p) = bounding_box(shapes).ok_or(tr("Empty geometry", "Пустая геометрия"))?;
     let h = max_p[1] - min_p[1];
     if h <= 1e-6 {
-        return Err("Нулевая высота контура".into());
+        return Err(tr("Outline height is zero", "Нулевая высота контура").into());
     }
     let s = target_height_mm / h;
     let cx = 0.5 * (min_p[0] + max_p[0]);

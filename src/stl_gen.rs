@@ -1,3 +1,4 @@
+use crate::language::tr;
 use crate::contours::{offset_shapes, subtract_shapes, Pt, Shape, Shapes};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -79,7 +80,7 @@ fn triangulate_shape(shape: &Shape) -> Result<Vec<[Pt; 3]>, String> {
     }
 
     let indices = earcutr::earcut(&coords, &holes, 2)
-        .map_err(|e| format!("Ошибка триангуляции: {e:?}"))?;
+        .map_err(|e| localized_format!("Triangulation failed: {e:?}", "Ошибка триангуляции: {e:?}"))?;
 
     let mut tris = Vec::with_capacity(indices.len() / 3);
     for chunk in indices.chunks_exact(3) {
@@ -190,9 +191,19 @@ fn make_circle_shape(center: Pt, radius: f64, segments: usize) -> Shapes {
     vec![vec![c]]
 }
 
-fn find_interior_point(shapes: &Shapes) -> Option<Pt> {
-    // Pick a point on a horizontal scanline at 25% height from bottom of the first shape
-    let shape = shapes.first()?;
+fn wire_hole(inner: &Shapes, diameter: f64) -> Option<Shapes> {
+    if diameter <= 0.5 || inner.is_empty() {
+        return None;
+    }
+    // A valid center must leave the entire bore inside the cavity.
+    let radius = diameter * 0.5;
+    let centers = offset_shapes(inner, -radius - 0.05);
+    centers.iter().find_map(interior_point).map(|p| make_circle_shape(p, radius, 24))
+}
+
+fn interior_point(shape: &Shape) -> Option<Pt> {
+    // Pick a point on a horizontal scanline at 35% height
+
     let outer = shape.first()?;
     if outer.len() < 3 {
         return None;
@@ -229,19 +240,24 @@ fn find_interior_point(shapes: &Shapes) -> Option<Pt> {
     best_x.map(|x| [x, y])
 }
 
-pub fn generate_parts(base_shapes: &Shapes, params: &BuildParams) -> Result<Vec<GeneratedPart>, String> {
+pub struct Generation {
+    pub parts: Vec<GeneratedPart>,
+    pub hole_omitted: bool,
+}
+
+pub fn generate_parts(base_shapes: &Shapes, params: &BuildParams) -> Result<Generation, String> {
     if base_shapes.is_empty() {
-        return Err("Нет геометрии для генерации".into());
+        return Err(tr("No geometry to generate", "Нет геометрии для генерации").into());
     }
 
     match params.mode {
         BuildMode::SolidExtrude => {
             let tris = extrude_prism(base_shapes, 0.0, params.total_depth_mm)?;
-            Ok(vec![GeneratedPart {
+            Ok(Generation { hole_omitted: false, parts: vec![GeneratedPart {
                 suffix: "solid",
-                label: "Объёмная модель",
+                label: tr("Solid model", "Объёмная модель"),
                 tris,
-            }])
+            }] })
         }
         BuildMode::ThreePartLightbox => {
             let body_inner = offset_shapes(base_shapes, -params.outer_wall_mm);
@@ -252,13 +268,7 @@ pub fn generate_parts(base_shapes: &Shapes, params: &BuildParams) -> Result<Vec<
             );
             let lid_shape = liner_outer.clone();
 
-            let hole_clip = if params.wire_hole_dia_mm > 0.5 {
-                let ref_shapes = if !liner_inner.is_empty() { &liner_inner } else { &body_inner };
-                find_interior_point(ref_shapes)
-                    .map(|pt| make_circle_shape(pt, params.wire_hole_dia_mm * 0.5, 24))
-            } else {
-                None
-            };
+            let hole_clip = wire_hole(&liner_inner, params.wire_hole_dia_mm);
 
             let body_tris = build_hollow_tray(
                 base_shapes,
@@ -291,24 +301,27 @@ pub fn generate_parts(base_shapes: &Shapes, params: &BuildParams) -> Result<Vec<
 
             let mut parts = vec![GeneratedPart {
                 suffix: "body_black",
-                label: "Корпус (чёрный)",
+                label: tr("Shell (black)", "Корпус (чёрный)"),
                 tris: body_tris,
             }];
             if !liner_tris.is_empty() {
                 parts.push(GeneratedPart {
                     suffix: "liner_white",
-                    label: "Стакан-отражатель (белый)",
+                    label: tr("Reflector insert (white)", "Стакан-отражатель (белый)"),
                     tris: liner_tris,
                 });
             }
             if !lid_tris.is_empty() {
                 parts.push(GeneratedPart {
                     suffix: "lid_diffuser",
-                    label: "Крышка-рассеиватель",
+                    label: tr("Diffuser lid", "Крышка-рассеиватель"),
                     tris: lid_tris,
                 });
             }
-            Ok(parts)
+            Ok(Generation {
+                parts,
+                hole_omitted: params.wire_hole_dia_mm > 0.5 && hole_clip.is_none(),
+            })
         }
         BuildMode::TwoPartBox => {
             // Simple 2-part box: body with built-in shelf + lid
@@ -320,12 +333,7 @@ pub fn generate_parts(base_shapes: &Shapes, params: &BuildParams) -> Result<Vec<
             let inner = offset_shapes(base_shapes, -(params.outer_wall_mm + params.shelf_width_mm));
             let lid_shape = offset_shapes(base_shapes, -(params.outer_wall_mm + params.clearance_mm));
 
-            let hole_clip = if params.wire_hole_dia_mm > 0.5 {
-                find_interior_point(&inner)
-                    .map(|pt| make_circle_shape(pt, params.wire_hole_dia_mm * 0.5, 24))
-            } else {
-                None
-            };
+            let hole_clip = wire_hole(&inner, params.wire_hole_dia_mm);
 
             let z_shelf = (params.total_depth_mm - params.lid_thickness_mm).max(params.back_thickness_mm + 1.0);
             let mut body_tris = Vec::new();
@@ -354,23 +362,26 @@ pub fn generate_parts(base_shapes: &Shapes, params: &BuildParams) -> Result<Vec<
 
             let mut parts = vec![GeneratedPart {
                 suffix: "body",
-                label: "Корпус с полкой",
+                label: tr("Shell with ledge", "Корпус с полкой"),
                 tris: body_tris,
             }];
             if !lid_shape.is_empty() {
                 parts.push(GeneratedPart {
                     suffix: "lid",
-                    label: "Крышка-рассеиватель",
+                    label: tr("Diffuser lid", "Крышка-рассеиватель"),
                     tris: extrude_prism(&lid_shape, 0.0, params.lid_thickness_mm)?,
                 });
             }
-            Ok(parts)
+            Ok(Generation {
+                parts,
+                hole_omitted: params.wire_hole_dia_mm > 0.5 && hole_clip.is_none(),
+            })
         }
     }
 }
 
 pub fn write_stl(path: &Path, tris: &[Tri]) -> Result<(), String> {
-    let mut f = std::fs::File::create(path).map_err(|e| format!("Не удалось создать файл {}: {e}", path.display()))?;
+    let mut f = std::fs::File::create(path).map_err(|e| localized_format!("Could not create file {}: {e}", "Не удалось создать файл {}: {e}", path.display()))?;
     let mut header = [0u8; 80];
     let title = b"Generated by NeonSTLGen";
     header[..title.len()].copy_from_slice(title);
@@ -408,8 +419,86 @@ pub fn verify_watertight(tris: &[Tri]) -> usize {
         .count()
 }
 
+// Work in units of the serialized vertex precision (0.0001 mm).
+const UNITS: f64 = 10_000.0;
+pub const GAP_MM: f64 = 12.0;
+const GAP: f64 = GAP_MM * UNITS;
+
+fn layout_3mf(parts: &[GeneratedPart], bed_x: f64, bed_y: f64) -> Result<Vec<[f64; 2]>, String> {
+    let bed = [(bed_x * UNITS).floor(), (bed_y * UNITS).floor()];
+    let mut bounds = Vec::new();
+    for part in parts {
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for v in part.tris.iter().flatten() {
+            for axis in 0..2 {
+                let coord = (v[axis] * UNITS).round_ties_even();
+                min[axis] = min[axis].min(coord);
+                max[axis] = max[axis].max(coord);
+            }
+        }
+        let size = [max[0] - min[0], max[1] - min[1]];
+        if size.iter().any(|&d| !d.is_finite() || d <= 0.0) {
+            return Err(localized_format!("Invalid dimensions for part {}", "Некорректные габариты детали {}", part.label));
+        }
+        bounds.push((min, size));
+    }
+
+    // With at most three parts, cyclic orderings cover every choice of pair.
+    // Swap the packing axes to try columns without rotating the meshes.
+    let n = parts.len();
+    for a in 0..2 {
+        let b = 1 - a;
+        for start in 0..n {
+            let order: Vec<_> = (0..n).map(|i| (start + i) % n).collect();
+            for columns in (1..=n).rev() {
+                let mut offsets = vec![[0.0; 2]; n];
+                let mut y = 0.0;
+                let mut fits = true;
+                for row in order.chunks(columns) {
+                    let width = row.iter().map(|&i| bounds[i].1[a]).sum::<f64>()
+                        + GAP * (row.len() - 1) as f64;
+                    let height = row.iter().map(|&i| bounds[i].1[b]).fold(0.0, f64::max);
+                    if width > bed[a] || y + height > bed[b] {
+                        fits = false;
+                        break;
+                    }
+                    let mut x = ((bed[a] - width) / 2.0).floor();
+                    for &i in row {
+                        let (min, size) = bounds[i];
+                        offsets[i][a] = x - min[a];
+                        offsets[i][b] = y + ((height - size[b]) / 2.0).floor() - min[b];
+                        x += size[a] + GAP;
+                    }
+                    y += height + GAP;
+                }
+                if fits {
+                    let margin = ((bed[b] - (y - GAP)) / 2.0).floor();
+                    for offset in &mut offsets {
+                        offset[b] += margin;
+                        offset[a] /= UNITS;
+                        offset[b] /= UNITS;
+                    }
+                    return Ok(offsets);
+                }
+            }
+        }
+    }
+    Err(localized_format!("The 3MF set does not fit the {bed_x} × {bed_y} mm bed with 12 mm gaps. Reduce the outline height or export separate STLs.", "Комплект 3MF не помещается на стол {bed_x} × {bed_y} мм с интервалом 12 мм. Уменьшите высоту контура или экспортируйте детали отдельно в STL."))
+}
+
 pub fn write_3mf(path: &Path, parts: &[GeneratedPart], bed_x: f64, bed_y: f64) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("Не удалось создать {}: {e}", path.display()))?;
+    let offsets = layout_3mf(parts, bed_x, bed_y)?;
+    for part in parts {
+        if verify_watertight(&part.tris) != 0 {
+            return Err(localized_format!(
+                "Open mesh in {}. Adjust the wall thickness or outline height.",
+                "Незамкнутая сетка детали {}. Измените толщину стенок или высоту контура.",
+                part.label
+            ));
+        }
+    }
+    let file = std::fs::File::create(path).map_err(|e| localized_format!("Could not create {}: {e}", "Не удалось создать {}: {e}", path.display()))?;
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
@@ -445,20 +534,15 @@ pub fn write_3mf(path: &Path, parts: &[GeneratedPart], bed_x: f64, bed_y: f64) -
 "#,
     );
 
-    let mut part_widths = Vec::with_capacity(parts.len());
     for (idx, part) in parts.iter().enumerate() {
         let obj_id = idx + 1;
         let mut vert_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
         let mut verts: Vec<DVec3> = Vec::new();
         let mut tri_indices: Vec<[usize; 3]> = Vec::with_capacity(part.tris.len());
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
 
         for [a, b, c] in &part.tris {
             let mut idxs = [0usize; 3];
             for (k, &v) in [a, b, c].iter().enumerate() {
-                min_x = min_x.min(v.x);
-                max_x = max_x.max(v.x);
                 let key = (
                     (v.x * 1000.0).round() as i64,
                     (v.y * 1000.0).round() as i64,
@@ -473,7 +557,6 @@ pub fn write_3mf(path: &Path, parts: &[GeneratedPart], bed_x: f64, bed_y: f64) -
             }
             tri_indices.push(idxs);
         }
-        part_widths.push((max_x - min_x).max(10.0));
 
         model_xml.push_str(&format!("    <object id=\"{obj_id}\" type=\"model\" name=\"{}\">\n      <mesh>\n        <vertices>\n", part.suffix));
         for v in &verts {
@@ -487,17 +570,11 @@ pub fn write_3mf(path: &Path, parts: &[GeneratedPart], bed_x: f64, bed_y: f64) -
     }
 
     model_xml.push_str("  </resources>\n  <build>\n");
-    let gap = 12.0;
-    let total_w: f64 = part_widths.iter().sum::<f64>() + gap * (parts.len().saturating_sub(1) as f64);
-    let mut cur_x = 0.5 * bed_x - 0.5 * total_w;
-    let cy = 0.5 * bed_y;
-    for (idx, w) in part_widths.iter().enumerate() {
+    for (idx, [cx, cy]) in offsets.iter().enumerate() {
         let obj_id = idx + 1;
-        let cx = cur_x + 0.5 * w;
         model_xml.push_str(&format!(
-            "    <item objectid=\"{obj_id}\" transform=\"1 0 0 0 1 0 0 0 1 {cx:.3} {cy:.3} 0\"/>\n"
+            "    <item objectid=\"{obj_id}\" transform=\"1 0 0 0 1 0 0 0 1 {cx:.4} {cy:.4} 0\"/>\n"
         ));
-        cur_x += w + gap;
     }
     model_xml.push_str("  </build>\n</model>\n");
 
@@ -539,6 +616,61 @@ mod tests {
     use crate::contours::text_to_shapes;
 
     #[test]
+    fn layout_fits_exact_grid_and_single_part() {
+        let parts: Vec<_> = (0..3).map(|_| GeneratedPart {
+            suffix: "square", label: "square",
+            tris: vec![[DVec3::ZERO, DVec3::X * 104.0, DVec3::Y * 104.0]],
+        }).collect();
+        assert_eq!(layout_3mf(&parts, 220.0, 220.0).unwrap(),
+                   [[0.0, 0.0], [116.0, 0.0], [58.0, 116.0]]);
+        assert!(layout_3mf(&parts, 219.99, 220.0).is_err());
+        assert_eq!(layout_3mf(&parts[..1], 104.0, 104.0).unwrap(), [[0.0, 0.0]]);
+        assert!(layout_3mf(&parts[..1], 104.0, 103.99).is_err());
+    }
+
+    #[test]
+    fn export_checks_actual_3mf_coordinates() {
+        use std::io::Read;
+        let path = std::env::temp_dir().join(format!("neon-layout-{}.3mf", std::process::id()));
+        let parts: Vec<_> = (0..3).map(|i| {
+            let origin = DVec3::new(i as f64 * 8.0, -40.0, 0.0);
+            GeneratedPart {
+                suffix: "test", label: "test",
+                tris: {
+                    let a = origin + DVec3::X * 180.0;
+                    let b = origin + DVec3::Y * 60.0;
+                    let c = origin + DVec3::Z;
+                    vec![[origin,b,a], [origin,a,c], [origin,c,b], [a,b,c]]
+                },
+            }
+        }).collect();
+        write_3mf(&path, &parts, 220.0, 220.0).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive.by_name("3D/3dmodel.model").unwrap().read_to_string(&mut xml).unwrap();
+        let mut intervals = Vec::new();
+        for (i, item) in xml.lines().filter(|l| l.contains("<item ")).enumerate() {
+            let transform = item.split('"').nth(3).unwrap();
+            let t: Vec<f64> = transform.split_whitespace().map(|v| v.parse().unwrap()).collect();
+            let x = t[9] + i as f64 * 8.0;
+            let y = t[10] - 40.0;
+            assert!(x >= 0.0 && x + 180.0 <= 220.0, "x={x}");
+            assert!(y >= 0.0 && y + 60.0 <= 220.0, "y={y}");
+            intervals.push(y);
+        }
+        assert_eq!(intervals.len(), 3);
+        intervals.sort_by(f64::total_cmp);
+        assert!(intervals.windows(2).all(|w| w[1] - w[0] >= 72.0));
+        assert!(write_3mf(&path, &parts, 220.0, 170.0).is_err());
+        let mut broken = parts;
+        broken[0].tris.pop();
+        assert!(write_3mf(&path, &broken, 220.0, 220.0).is_err());
+        assert_eq!(bytes, std::fs::read(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn test_watertight_letter_with_hole() {
         let font_bytes = std::fs::read(r"C:\Windows\Fonts\arial.ttf").expect("arial.ttf");
         let shapes = text_to_shapes(&font_bytes, "AO", 140.0, 4.0, 0.0).expect("text_to_shapes");
@@ -546,7 +678,9 @@ mod tests {
         for mode in [BuildMode::ThreePartLightbox, BuildMode::TwoPartBox, BuildMode::SolidExtrude] {
             let mut params = BuildParams::default();
             params.mode = mode;
-            let parts = generate_parts(&shapes, &params).expect("generate_parts");
+            let result = generate_parts(&shapes, &params).expect("generate_parts");
+            assert!(!result.hole_omitted);
+            let parts = result.parts;
             assert!(!parts.is_empty());
             for part in &parts {
                 let bad = verify_watertight(&part.tris);
@@ -554,7 +688,8 @@ mod tests {
             }
             if mode == BuildMode::ThreePartLightbox {
                 let tmp = std::env::temp_dir().join("test_neon_export.3mf");
-                write_3mf(&tmp, &parts, 220.0, 220.0).expect("write_3mf");
+                assert!(write_3mf(&tmp, &parts, 220.0, 220.0).is_err());
+                write_3mf(&tmp, &parts, 500.0, 500.0).expect("write_3mf");
                 assert!(tmp.exists());
                 let _ = std::fs::remove_file(tmp);
             }
