@@ -7,8 +7,8 @@ mod contours;
 mod stl_gen;
 
 use contours::{
-    bounding_box, font_preview_contours, offset_shapes, scan_windows_fonts, svg_to_shapes,
-    text_to_shapes, FontEntry, Pt, Shapes,
+    bounding_box, font_preview_contours, offset_shapes, scan_windows_fonts,
+    split_shapes_with_dovetail, svg_to_shapes, text_to_shapes, FontEntry, Pt, Shapes,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -65,6 +65,9 @@ struct NeonApp {
     target_height_mm: f64,
     letter_spacing_mm: f64,
     connect_bar_mm: f64,
+    auto_split_sections: bool,
+    preview_section_idx: usize,
+    split_sections: Vec<Shapes>,
 
     printer_idx: usize,
     bed_x: f64,
@@ -136,6 +139,9 @@ impl NeonApp {
             target_height_mm: 150.0,
             letter_spacing_mm: 2.0,
             connect_bar_mm: 0.0,
+            auto_split_sections: false,
+            preview_section_idx: 0,
+            split_sections: Vec::new(),
             printer_idx: 0,
             bed_x: PRINTERS[0].x,
             bed_y: PRINTERS[0].y,
@@ -195,12 +201,13 @@ impl NeonApp {
                 if self.font_bytes_cache.is_empty() {
                     Err(tr("No font loaded", "Шрифт не загружен").to_string())
                 } else {
+                    let bar = if self.auto_split_sections { 0.0 } else { self.connect_bar_mm };
                     text_to_shapes(
                         &self.font_bytes_cache,
                         &self.text,
                         self.target_height_mm,
                         self.letter_spacing_mm,
-                        self.connect_bar_mm,
+                        bar,
                     )
                 }
             }
@@ -214,7 +221,25 @@ impl NeonApp {
         };
 
         match res {
-            Ok(shapes) => {
+            Ok(raw_shapes) => {
+                self.split_sections = if self.auto_split_sections {
+                    split_shapes_with_dovetail(
+                        &raw_shapes,
+                        self.bed_x,
+                        self.connect_bar_mm.max(12.0),
+                        self.params.clearance_mm,
+                    )
+                } else {
+                    vec![raw_shapes]
+                };
+                if self.preview_section_idx >= self.split_sections.len() {
+                    self.preview_section_idx = 0;
+                }
+                let shapes = self
+                    .split_sections
+                    .get(self.preview_section_idx)
+                    .cloned()
+                    .unwrap_or_default();
                 self.preview_bbox = bounding_box(&shapes);
                 let inset = match self.params.mode {
                     BuildMode::ThreePartLightbox => {
@@ -285,6 +310,38 @@ impl NeonApp {
             self.error_msg = Some(tr("No geometry to export", "Нет геометрии для экспорта").into());
             return;
         }
+        if self.split_sections.len() > 1 {
+            let mut saved_files = Vec::new();
+            let mut any_hole_omitted = false;
+            for (idx, sec) in self.split_sections.iter().enumerate() {
+                match generate_parts(sec, &self.params) {
+                    Ok(result) => {
+                        any_hole_omitted |= result.hole_omitted;
+                        let filename = format!("{}_part{}.3mf", self.project_name.trim(), idx + 1);
+                        let path = self.output_dir.join(&filename);
+                        if let Err(e) = write_3mf(&path, &result.parts, self.bed_x, self.bed_y) {
+                            self.error_msg = Some(e);
+                            return;
+                        }
+                        saved_files.push(filename);
+                    }
+                    Err(e) => {
+                        self.error_msg = Some(e);
+                        return;
+                    }
+                }
+            }
+            self.error_msg = None;
+            self.status_msg = localized_format!(
+                "Saved {} 3MF section projects to {}:\n{}",
+                "Сохранено {} секций (.3mf) в {}:\n{}",
+                saved_files.len(),
+                self.output_dir.display(),
+                saved_files.join("\n")
+            );
+            self.report_wire_hole(any_hole_omitted);
+            return;
+        }
         match generate_parts(&self.preview_shapes, &self.params) {
             Ok(result) => {
                 let parts = result.parts;
@@ -313,6 +370,47 @@ impl NeonApp {
         }
         if self.preview_shapes.is_empty() {
             self.error_msg = Some(tr("No geometry to export", "Нет геометрии для экспорта").into());
+            return;
+        }
+        if self.split_sections.len() > 1 {
+            let mut saved = Vec::new();
+            let mut any_hole_omitted = false;
+            for (idx, sec) in self.split_sections.iter().enumerate() {
+                match generate_parts(sec, &self.params) {
+                    Ok(result) => {
+                        any_hole_omitted |= result.hole_omitted;
+                        for part in &result.parts {
+                            let bad = verify_watertight(&part.tris);
+                            let filename = format!("{}_part{}_{}.stl", self.project_name.trim(), idx + 1, part.suffix);
+                            let path = self.output_dir.join(&filename);
+                            if let Err(e) = write_stl(&path, &part.tris) {
+                                self.error_msg = Some(e);
+                                return;
+                            }
+                            saved.push(localized_format!(
+                                "{} ({} triangles, unmatched edges: {})",
+                                "{} ({} треуг., дыр: {})",
+                                filename,
+                                part.tris.len(),
+                                bad
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        self.error_msg = Some(e);
+                        return;
+                    }
+                }
+            }
+            self.error_msg = None;
+            self.status_msg = localized_format!(
+                "Saved {} sections to {}:\n{}",
+                "Сохранено {} секций в {}:\n{}",
+                self.split_sections.len(),
+                self.output_dir.display(),
+                saved.join("\n")
+            );
+            self.report_wire_hole(any_hole_omitted);
             return;
         }
         match generate_parts(&self.preview_shapes, &self.params) {
@@ -566,6 +664,12 @@ impl eframe::App for NeonApp {
                                     self.dirty = true;
                                 }
                             });
+                            if ui.checkbox(&mut self.auto_split_sections, tr("Auto-split long signs with dovetail bar", "Авто-разбиение длинных надписей (планка + замок)")).changed() {
+                                if self.auto_split_sections && self.connect_bar_mm < 10.0 {
+                                    self.connect_bar_mm = 12.0;
+                                }
+                                self.dirty = true;
+                            }
                         }
                         InputSource::Svg => {
                             ui.horizontal(|ui| {
@@ -761,6 +865,18 @@ impl eframe::App for NeonApp {
                     ui.colored_label(if ui.visuals().dark_mode { egui::Color32::LIGHT_GREEN } else { egui::Color32::from_rgb(0, 110, 56) }, tr("Outline fits the bed", "Контур помещается на стол"));
                 } else {
                     ui.colored_label(error_color(ui), tr("Exceeds build volume!", "Не помещается на стол!"));
+                }
+                if self.split_sections.len() > 1 {
+                    ui.separator();
+                    ui.label(localized_format!("Section {}/{}", "Секция {}/{}", self.preview_section_idx + 1, self.split_sections.len()));
+                    if ui.button("<").clicked() && self.preview_section_idx > 0 {
+                        self.preview_section_idx -= 1;
+                        self.dirty = true;
+                    }
+                    if ui.button(">").clicked() && self.preview_section_idx + 1 < self.split_sections.len() {
+                        self.preview_section_idx += 1;
+                        self.dirty = true;
+                    }
                 }
             });
 

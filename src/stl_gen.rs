@@ -87,12 +87,85 @@ fn triangulate_shape(shape: &Shape) -> Result<Vec<[Pt; 3]>, String> {
         let a = pts_flat[chunk[0]];
         let b = pts_flat[chunk[1]];
         let c = pts_flat[chunk[2]];
-        // Ensure CCW in XY
+        // Ensure CCW in XY without dropping any earcutr triangle (preserves watertightness)
         let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        if cross > 1e-12 {
+        if cross >= 0.0 {
             tris.push([a, b, c]);
-        } else if cross < -1e-12 {
+        } else {
             tris.push([a, c, b]);
+        }
+    }
+
+    // If earcutr's eliminate_holes/filter_points skipped collinear vertices on a boundary edge,
+    // split the corresponding cap triangle so cap edges match wall edges 1:1.
+    if shape.len() > 1 {
+        let mut wall_edges = std::collections::HashSet::new();
+        for contour in shape {
+            let n = contour.len();
+            for i in 0..n {
+                let p0 = contour[i];
+                let p1 = contour[(i + 1) % n];
+                wall_edges.insert((
+                    (p0[0] * 1000.0).round() as i64,
+                    (p0[1] * 1000.0).round() as i64,
+                    (p1[0] * 1000.0).round() as i64,
+                    (p1[1] * 1000.0).round() as i64,
+                ));
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut half_edges: HashMap<(i64, i64, i64, i64), usize> = HashMap::new();
+            for [a, b, c] in &tris {
+                for (p0, p1) in [(a, b), (b, c), (c, a)] {
+                    *half_edges
+                        .entry((
+                            (p0[0] * 1000.0).round() as i64,
+                            (p0[1] * 1000.0).round() as i64,
+                            (p1[0] * 1000.0).round() as i64,
+                            (p1[1] * 1000.0).round() as i64,
+                        ))
+                        .or_insert(0) += 1;
+                }
+            }
+            'tri_loop: for ti in 0..tris.len() {
+                let tri = tris[ti];
+                for (ei, (p0, p1, opp)) in [
+                    (0, (tri[0], tri[1], tri[2])),
+                    (1, (tri[1], tri[2], tri[0])),
+                    (2, (tri[2], tri[0], tri[1])),
+                ] {
+                    let k = (
+                        (p0[0] * 1000.0).round() as i64,
+                        (p0[1] * 1000.0).round() as i64,
+                        (p1[0] * 1000.0).round() as i64,
+                        (p1[1] * 1000.0).round() as i64,
+                    );
+                    let rev = (k.2, k.3, k.0, k.1);
+                    if half_edges.get(&rev).copied().unwrap_or(0) == 0 && !wall_edges.contains(&k) {
+                        // Find a vertex in pts_flat strictly on segment p0 -> p1
+                        let dx = p1[0] - p0[0];
+                        let dy = p1[1] - p0[1];
+                        let len2 = dx * dx + dy * dy;
+                        if len2 > 1e-8 {
+                            for &m in &pts_flat {
+                                let t = ((m[0] - p0[0]) * dx + (m[1] - p0[1]) * dy) / len2;
+                                if t > 1e-4 && t < 1.0 - 1e-4 {
+                                    let cross = (m[0] - p0[0]) * dy - (m[1] - p0[1]) * dx;
+                                    if cross.abs() / len2.sqrt() < 1e-3 {
+                                        let _ = ei;
+                                        tris[ti] = [p0, m, opp];
+                                        tris.push([m, p1, opp]);
+                                        changed = true;
+                                        break 'tri_loop;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(tris)
@@ -148,6 +221,42 @@ fn extrude_prism(shapes: &Shapes, z0: f64, z1: f64) -> Result<Vec<Tri>, String> 
     Ok(tris)
 }
 
+fn point_in_shape(pt: Pt, shape: &Shape) -> bool {
+    let mut inside = false;
+    for contour in shape {
+        let n = contour.len();
+        for i in 0..n {
+            let a = contour[i];
+            let b = contour[(i + 1) % n];
+            if (a[1] > pt[1]) != (b[1] > pt[1]) {
+                let x_int = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                if pt[0] < x_int {
+                    inside = !inside;
+                }
+            }
+        }
+    }
+    inside
+}
+
+fn inject_hole(shapes: &Shapes, hole_ccw: &[Pt]) -> Shapes {
+    if hole_ccw.len() < 3 {
+        return shapes.clone();
+    }
+    let cx = hole_ccw.iter().map(|p| p[0]).sum::<f64>() / hole_ccw.len() as f64;
+    let cy = hole_ccw.iter().map(|p| p[1]).sum::<f64>() / hole_ccw.len() as f64;
+    let mut out = shapes.clone();
+    let mut hole_cw = hole_ccw.to_vec();
+    hole_cw.reverse();
+    for shape in &mut out {
+        if point_in_shape([cx, cy], shape) {
+            shape.push(hole_cw);
+            break;
+        }
+    }
+    out
+}
+
 fn build_hollow_tray(
     outer: &Shapes,
     inner: &Shapes,
@@ -164,12 +273,11 @@ fn build_hollow_tray(
     let rim = subtract_shapes(outer, inner);
 
     if let Some(hole) = hole_clip {
-        let outer_holed = subtract_shapes(outer, hole);
-        let inner_holed = subtract_shapes(inner, hole);
+        let hole_ccw = &hole[0][0];
+        let outer_holed = inject_hole(outer, hole_ccw);
+        let inner_holed = inject_hole(inner, hole_ccw);
         add_cap(&mut tris, &outer_holed, z_bot, false)?;
         add_cap(&mut tris, &inner_holed, z_floor, true)?;
-        // Note: inner_holed contains the hole contour as a CW hole inside inner!
-        // Wait: to keep zero T-junctions, we add walls for `hole` from z_bot to z_floor!
         add_walls(&mut tris, hole, z_bot, z_floor, false);
     } else {
         add_cap(&mut tris, outer, z_bot, false)?;
@@ -279,7 +387,8 @@ pub fn generate_parts(base_shapes: &Shapes, params: &BuildParams) -> Result<Gene
                 hole_clip.as_ref(),
             )?;
 
-            let liner_height = (params.total_depth_mm - params.lid_thickness_mm).max(params.liner_floor_mm + 1.0);
+            let liner_height = (params.total_depth_mm - params.back_thickness_mm - params.lid_thickness_mm)
+                .max(params.liner_floor_mm + 1.0);
             let liner_tris = if !liner_outer.is_empty() {
                 build_hollow_tray(
                     &liner_outer,
@@ -687,11 +796,36 @@ mod tests {
                 assert_eq!(bad, 0, "Part {} in mode {:?} had {} bad edges", part.suffix, mode, bad);
             }
             if mode == BuildMode::ThreePartLightbox {
+                // Verify liner + back_thickness + lid_thickness == total_depth_mm
+                let liner = parts.iter().find(|p| p.suffix == "liner_white").expect("liner");
+                let max_z = liner.tris.iter().flatten().map(|v| v.z).fold(0.0_f64, f64::max);
+                assert!(
+                    (max_z + params.back_thickness_mm + params.lid_thickness_mm - params.total_depth_mm).abs() < 1e-4,
+                    "Liner height {} + back {} + lid {} != total {}",
+                    max_z, params.back_thickness_mm, params.lid_thickness_mm, params.total_depth_mm
+                );
+
                 let tmp = std::env::temp_dir().join("test_neon_export.3mf");
                 assert!(write_3mf(&tmp, &parts, 220.0, 220.0).is_err());
                 write_3mf(&tmp, &parts, 500.0, 500.0).expect("write_3mf");
                 assert!(tmp.exists());
                 let _ = std::fs::remove_file(tmp);
+            }
+        }
+    }
+
+    #[test]
+    fn test_auto_split_high_one_dovetail() {
+        let font_bytes = std::fs::read(r"C:\Windows\Fonts\arial.ttf").expect("arial.ttf");
+        let raw = text_to_shapes(&font_bytes, "HIGH ONE", 120.0, 4.0, 0.0).expect("text_to_shapes");
+        let sections = crate::contours::split_shapes_with_dovetail(&raw, 220.0, 12.0, 0.25);
+        assert!(sections.len() >= 2, "Expected >=2 sections for HIGH ONE on 220mm bed");
+        for (idx, sec) in sections.iter().enumerate() {
+            let (min_p, max_p) = crate::contours::bounding_box(sec).expect("bbox");
+            assert!(max_p[0] - min_p[0] <= 220.0, "Section {} wider than 220mm", idx);
+            let res = generate_parts(sec, &BuildParams::default()).expect("generate_parts");
+            for part in &res.parts {
+                assert_eq!(verify_watertight(&part.tris), 0, "Bad edges in section {} {}", idx, part.suffix);
             }
         }
     }

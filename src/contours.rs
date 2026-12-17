@@ -383,8 +383,33 @@ pub fn offset_shapes(shapes: &Shapes, delta: f64) -> Shapes {
     if delta.abs() < 1e-6 {
         return shapes.clone();
     }
-    let style = OutlineStyle::new(delta).line_join(LineJoin::Round(0.2));
-    shapes.outline(&style)
+    let style = OutlineStyle::new(delta).line_join(LineJoin::Miter(2.0));
+    let mut out = shapes.outline(&style);
+    // Remove micro-segments (< 0.005 mm) so boolean rim and walls share identical vertices
+    for shape in &mut out {
+        for contour in shape.iter_mut() {
+            let mut cleaned: Vec<Pt> = Vec::with_capacity(contour.len());
+            for &p in contour.iter() {
+                if let Some(&prev) = cleaned.last() {
+                    if (p[0] - prev[0]).hypot(p[1] - prev[1]) < 0.005 {
+                        continue;
+                    }
+                }
+                cleaned.push(p);
+            }
+            if cleaned.len() >= 2 {
+                let first = cleaned[0];
+                let last = *cleaned.last().unwrap();
+                if (first[0] - last[0]).hypot(first[1] - last[1]) < 0.005 {
+                    cleaned.pop();
+                }
+            }
+            *contour = cleaned;
+        }
+        shape.retain(|c| c.len() >= 3);
+    }
+    out.retain(|s| !s.is_empty());
+    clean_collinear(out)
 }
 
 pub fn font_preview_contours(path: &Path) -> Vec<Vec<[f32; 2]>> {
@@ -450,4 +475,189 @@ pub fn font_preview_contours(path: &Path) -> Vec<Vec<[f32; 2]>> {
 pub fn subtract_shapes(subj: &Shapes, clip: &Shapes) -> Shapes {
     FloatOverlay::with_subj_and_clip(subj, clip)
         .overlay(OverlayRule::Difference, FillRule::NonZero)
+}
+
+pub fn union_shapes(subj: &Shapes, clip: &Shapes) -> Shapes {
+    let mut all = subj.clone();
+    all.extend(clip.iter().cloned());
+    FloatOverlay::with_subj(&all)
+        .overlay(OverlayRule::Union, FillRule::NonZero)
+}
+
+pub fn intersect_shapes(subj: &Shapes, clip: &Shapes) -> Shapes {
+    FloatOverlay::with_subj_and_clip(subj, clip)
+        .overlay(OverlayRule::Intersect, FillRule::NonZero)
+}
+
+pub fn clean_collinear(mut shapes: Shapes) -> Shapes {
+    for shape in &mut shapes {
+        for contour in shape.iter_mut() {
+            let mut changed = true;
+            while changed && contour.len() >= 3 {
+                changed = false;
+                let n = contour.len();
+                let mut next_c = Vec::with_capacity(n);
+                for i in 0..n {
+                    let prev = contour[(i + n - 1) % n];
+                    let curr = contour[i];
+                    let next = contour[(i + 1) % n];
+                    let dx1 = curr[0] - prev[0];
+                    let dy1 = curr[1] - prev[1];
+                    let dx2 = next[0] - curr[0];
+                    let dy2 = next[1] - curr[1];
+                    let l1 = dx1.hypot(dy1);
+                    let l2 = dx2.hypot(dy2);
+                    if l1 < 0.02 || l2 < 0.02 {
+                        changed = true;
+                        continue;
+                    }
+                    let sin_ang = (dx1 * dy2 - dy1 * dx2).abs() / (l1 * l2);
+                    if sin_ang < 1e-3 && (dx1 * dx2 + dy1 * dy2) > 0.0 {
+                        changed = true;
+                        continue;
+                    }
+                    next_c.push(curr);
+                }
+                *contour = next_c;
+            }
+        }
+        shape.retain(|c| c.len() >= 3);
+    }
+    shapes.retain(|s| !s.is_empty());
+    shapes
+}
+
+pub fn translate_to_origin(shapes: &Shapes) -> Shapes {
+    let Some((min_p, max_p)) = bounding_box(shapes) else {
+        return shapes.clone();
+    };
+    let cx = 0.5 * (min_p[0] + max_p[0]);
+    let cy = 0.5 * (min_p[1] + max_p[1]);
+    shapes
+        .iter()
+        .map(|s| s.iter().map(|c| c.iter().map(|&[x, y]| [x - cx, y - cy]).collect()).collect())
+        .collect()
+}
+
+/// Split `base_shapes` (without connecting bar) into bed-sized sections with a bottom connecting bar
+/// and male/female dovetail joints at each split boundary.
+pub fn split_shapes_with_dovetail(
+    base_shapes: &Shapes,
+    max_width_mm: f64,
+    bar_height_mm: f64,
+    clearance_mm: f64,
+) -> Vec<Shapes> {
+    let Some((overall_min, overall_max)) = bounding_box(base_shapes) else {
+        return Vec::new();
+    };
+    let bar_h = bar_height_mm.max(14.0);
+    let total_w = overall_max[0] - overall_min[0];
+    let safe_max = (max_width_mm - 14.0).max(30.0);
+
+    if total_w <= max_width_mm {
+        let bar = vec![vec![vec![
+            [overall_min[0], overall_min[1] - 0.5],
+            [overall_max[0], overall_min[1] - 0.5],
+            [overall_max[0], overall_min[1] + bar_h - 0.5],
+            [overall_min[0], overall_min[1] + bar_h - 0.5],
+        ]]];
+        return vec![translate_to_origin(&union_shapes(base_shapes, &bar))];
+    }
+
+    // Collect X-intervals of individual shapes
+    let mut intervals: Vec<(f64, f64)> = base_shapes
+        .iter()
+        .filter_map(|s| {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            for c in s {
+                for &[x, _] in c {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+            if min_x.is_finite() { Some((min_x, max_x)) } else { None }
+        })
+        .collect();
+    intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+
+    let mut cut_xs: Vec<f64> = Vec::new();
+    let mut grp_min = intervals[0].0;
+    let mut grp_max = intervals[0].1;
+
+    for &(sx0, sx1) in intervals.iter().skip(1) {
+        let new_max = grp_max.max(sx1);
+        if new_max - grp_min > safe_max {
+            // Cut in the gap between grp_max and sx0 (or at grp_max if overlapping)
+            let cut = if sx0 > grp_max { 0.5 * (grp_max + sx0) } else { grp_max };
+            cut_xs.push(cut);
+            grp_min = cut;
+            grp_max = sx1;
+        } else {
+            grp_max = new_max;
+        }
+    }
+
+    // Build section X-ranges
+    let mut bounds = Vec::with_capacity(cut_xs.len() + 2);
+    bounds.push(overall_min[0] - 1.0);
+    bounds.extend(cut_xs.iter().copied());
+    bounds.push(overall_max[0] + 1.0);
+
+    let dovetail_depth = (bar_h * 0.42).clamp(4.0, 6.0);
+    let neck_h = (bar_h * 0.16).clamp(1.8, 2.5);
+    let head_h = (bar_h * 0.26).clamp(2.8, 3.8);
+    let bar_y0 = overall_min[1] - 0.5;
+    let bar_y1 = bar_y0 + bar_h;
+    let cy = 0.5 * (bar_y0 + bar_y1);
+    let y_lo = overall_min[1] - 2.0;
+    let y_hi = overall_max[1] + 2.0;
+
+    let mut sections = Vec::new();
+    let n_sec = bounds.len() - 1;
+    for k in 0..n_sec {
+        let xl = bounds[k];
+        let xr = bounds[k + 1];
+        let strip = vec![vec![vec![[xl, y_lo], [xr, y_lo], [xr, y_hi], [xl, y_hi]]]];
+        let mut sec = intersect_shapes(base_shapes, &strip);
+
+        let bar_xl = if k == 0 { overall_min[0] } else { xl };
+        let bar_xr = if k + 1 == n_sec { overall_max[0] } else { xr };
+        let bar = vec![vec![vec![
+            [bar_xl, bar_y0],
+            [bar_xr, bar_y0],
+            [bar_xr, bar_y1],
+            [bar_xl, bar_y1],
+        ]]];
+        sec = union_shapes(&sec, &bar);
+
+        // Male dovetail on right edge
+        if k + 1 < n_sec {
+            let male = vec![vec![vec![
+                [bar_xr - 0.5, cy - neck_h],
+                [bar_xr + dovetail_depth, cy - head_h],
+                [bar_xr + dovetail_depth, cy + head_h],
+                [bar_xr - 0.5, cy + neck_h],
+            ]]];
+            sec = union_shapes(&sec, &male);
+        }
+
+        // Female dovetail pocket on left edge
+        if k > 0 {
+            let c = clearance_mm.max(0.1);
+            let female = vec![vec![vec![
+                [bar_xl - 0.5, cy - (neck_h + c)],
+                [bar_xl + dovetail_depth + c, cy - (head_h + c)],
+                [bar_xl + dovetail_depth + c, cy + (head_h + c)],
+                [bar_xl - 0.5, cy + (neck_h + c)],
+            ]]];
+            sec = subtract_shapes(&sec, &female);
+        }
+
+        if !sec.is_empty() {
+            sections.push(clean_collinear(translate_to_origin(&sec)));
+        }
+    }
+
+    sections
 }
